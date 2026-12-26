@@ -1,23 +1,23 @@
-name: Publish
+name: Stage NuGet release
 
 on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: 'CI workflow run ID to publish from'
+        description: 'CI workflow run ID to stage packages from'
         required: true
       confirm:
-        description: 'Type "publish" to confirm NuGet release'
+        description: 'Type "stage" to upload packages for review on NuGet.org'
         required: true
 
 permissions:
-  contents: write
+  actions: read
   id-token: write
 
 jobs:
-  publish:
+  stage:
     runs-on: ubuntu-latest
-    if: github.event.inputs.confirm == 'publish'
+    if: inputs.confirm == 'stage'
     environment: nuget
     steps:
       - name: Download packages from CI run
@@ -34,7 +34,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       # NOTE: NuGet/login@v1 still uses node16 — no node24 version available yet.
       # Monitor https://github.com/NuGet/login for updates.
@@ -44,20 +44,51 @@ jobs:
         with:
           user: ${{ secrets.NUGET_USER }}
 
-      - name: Publish to NuGet
+      - name: Stage packages in NuGet.org group markout
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
+          shopt -s nullglob
+          found=false
           for pkg in packages/*.nupkg; do
-            name=$(basename "$pkg")
-            case "$name" in
-              Markout.[0-9]*|Markout.Templates.*|Markout.Demo.*|MarkdownTable.Formatting.*)
-                echo "Publishing: $name"
-                dotnet nuget push "$pkg" \
-                  --api-key ${{ steps.login.outputs.NUGET_API_KEY }} \
-                  --source https://api.nuget.org/v3/index.json \
-                  --skip-duplicate
-                ;;
+            name=${pkg##*/}
+            filename=${name,,}
+            case "$filename" in
+              *.symbols.nupkg) continue ;;
+              markout.[0-9]*) id=markout ;;
+              markout.templates.*) id=markout.templates ;;
+              markout.demo.*) id=markout.demo ;;
+              markdowntable.formatting.*) id=markdowntable.formatting ;;
               *)
                 echo "Skipping: $name"
+                continue
+                ;;
+            esac
+            found=true
+            version=${filename#"$id".}
+            version=${version%.nupkg}
+
+            # Stage push has no --skip-duplicate; unchanged packages may already be public.
+            status=$(curl --silent --show-error --head --output /dev/null --write-out '%{http_code}' \
+              "https://api.nuget.org/v3-flatcontainer/$id/$version/$filename")
+            case "$status" in
+              200)
+                echo "Already published: $name"
+                ;;
+              404)
+                echo "Staging: $name"
+                dotnet package stage push "$pkg" \
+                  --source https://api.nuget.org/v3/index.json \
+                  --group markout
+                ;;
+              *)
+                echo "::error::Could not check $name on NuGet.org (HTTP $status)"
+                exit 1
                 ;;
             esac
           done
+          if ! "$found"; then
+            echo "::error::No release packages found in the CI artifact"
+            exit 1
+          fi
